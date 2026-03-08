@@ -49,18 +49,19 @@ async function registerSession(): Promise<void> {
   currentProjectPath = path;
 
   try {
-    await fetch(`${BRIDGE_URL}/session/register`, {
+    await fetch(`${BRIDGE_URL}/agents/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId,
+        id: sessionId,
         projectName: name,
-        projectPath: path
+        projectPath: path,
+        source: 'mcp',
       })
     });
-    console.error(`✅ Session registered: ${name} [${sessionId.substring(0, 7)}]`);
+    console.error(`✅ Agent registered: ${name} [${sessionId.substring(0, 7)}]`);
   } catch (error) {
-    console.error('⚠️  Failed to register session:', error);
+    console.error('⚠️  Failed to register agent:', error);
   }
 }
 
@@ -466,6 +467,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 // Cleanup function
 function cleanup() {
   console.error('\n👋 Shutting down MCP server...');
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
   if (bridgeProcess) {
     console.error('🛑 Stopping bridge process...');
     bridgeProcess.kill('SIGTERM');
@@ -484,13 +489,28 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
+// Heartbeat interval reference
+let heartbeatInterval: NodeJS.Timeout | null = null;
+
+async function sendHeartbeat(): Promise<void> {
+  try {
+    await fetch(`${BRIDGE_URL}/agents/${encodeURIComponent(getSessionId())}/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    // Silently ignore — bridge may be restarting
+  }
+}
+
 // Start the server
 async function main() {
-  // Ensure the bridge is running before starting the MCP server
   await ensureBridge();
-
-  // Register this Claude session
   await registerSession();
+
+  // Start heartbeat loop (every 30 seconds)
+  heartbeatInterval = setInterval(sendHeartbeat, 30_000);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
