@@ -141,6 +141,17 @@ bot.command('test', async (ctx) => {
   await ctx.reply('✅ Test notification received! Bridge is working.');
 });
 
+bot.command('done', async (ctx) => {
+  if (lastActiveProject) {
+    const name = lastActiveProject;
+    const result = killClaude(name);
+    lastActiveProject = null;
+    await ctx.reply(`👋 Session for *${name}* ended.\n\nSend \`ProjectName: message\` to start a new one.`, { parse_mode: 'Markdown' });
+  } else {
+    await ctx.reply('📭 No active session to end.');
+  }
+});
+
 bot.command('sessions', async (ctx) => {
   const allAgents = listAgents();
   if (allAgents.length === 0) {

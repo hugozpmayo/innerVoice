@@ -5,7 +5,7 @@ import { spawn, execSync, ChildProcess } from 'child_process';
 import { findProject, touchProject } from './project-registry.js';
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
-import { registerAgent, unregisterAgent } from './agent-tracker.js';
+import { registerAgent, unregisterAgent, heartbeat as agentHeartbeat } from './agent-tracker.js';
 
 // Load .env file from a directory and return as object
 function loadEnvFile(dirPath: string): Record<string, string> {
@@ -42,11 +42,13 @@ function loadEnvFile(dirPath: string): Record<string, string> {
 interface SpawnedProcess {
   agentId: string;
   projectName: string;
+  projectRootPath: string;  // Original project root (for worktree cleanup)
   process: ChildProcess;
   startTime: Date;
   initialPrompt?: string;
   worktreeBranch?: string;
   worktreePath?: string;
+  heartbeatInterval?: NodeJS.Timeout;
   onOutput?: (data: string, isError: boolean) => void;
 }
 
@@ -204,14 +206,21 @@ export async function spawnClaude(
       }
     });
 
+    // Send heartbeats on behalf of spawned agent (spawned CLIs don't use MCP)
+    const hbInterval = setInterval(() => {
+      agentHeartbeat(agentId);
+    }, 30_000);
+
     const spawned: SpawnedProcess = {
       agentId,
       projectName,
+      projectRootPath: project.path,
       process: claudeProcess,
       startTime: new Date(),
       initialPrompt,
       worktreeBranch,
       worktreePath,
+      heartbeatInterval: hbInterval,
       onOutput
     };
 
@@ -271,12 +280,14 @@ export async function spawnClaude(
     // Handle exit
     claudeProcess.on('exit', (code) => {
       console.log(`🛑 Agent ${agentId} exited (code: ${code})`);
+      if (spawned.heartbeatInterval) clearInterval(spawned.heartbeatInterval);
       activeProcesses.delete(agentId);
       unregisterAgent(agentId);
     });
 
     claudeProcess.on('error', (error) => {
       console.error(`❌ Agent ${agentId} error: ${error.message}`);
+      if (spawned.heartbeatInterval) clearInterval(spawned.heartbeatInterval);
       activeProcesses.delete(agentId);
       unregisterAgent(agentId);
       if (onOutput) {
@@ -324,13 +335,13 @@ export function killClaude(identifier: string): { success: boolean; message: str
 
   try {
     spawned.process.kill('SIGTERM');
+    if (spawned.heartbeatInterval) clearInterval(spawned.heartbeatInterval);
     activeProcesses.delete(spawned.agentId);
     unregisterAgent(spawned.agentId);
 
     // Clean up worktree if applicable
     if (spawned.worktreePath) {
-      const project = { path: spawned.worktreePath.split('.claude')[0].replace(/[/\\]$/, '') };
-      removeWorktree(project.path, spawned.worktreePath);
+      removeWorktree(spawned.projectRootPath, spawned.worktreePath);
     }
 
     return {
