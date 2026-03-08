@@ -23,6 +23,16 @@ import {
   loadProjects,
   validateProjectPath
 } from './project-registry.js';
+import {
+  registerAgent,
+  unregisterAgent,
+  heartbeat as agentHeartbeat,
+  getAgent,
+  listAgents,
+  findAgentByLabel,
+  checkForDeadAgents,
+  purgeDeadAgents,
+} from './agent-tracker.js';
 
 dotenv.config();
 
@@ -35,18 +45,8 @@ let ENABLED = process.env.ENABLED !== 'false'; // Now mutable for runtime toggli
 let chatId: string | null = process.env.TELEGRAM_CHAT_ID || null;
 const envPath = path.join(process.cwd(), '.env');
 
-// Session tracking for multi-project support
-interface ClaudeSession {
-  id: string;
-  projectName: string;
-  projectPath: string;
-  startTime: Date;
-  lastActivity: Date;
-  status: 'active' | 'idle';
-}
-
-const activeSessions = new Map<string, ClaudeSession>();
-const SESSION_TIMEOUT = 30 * 60 * 1000; // 30 minutes of inactivity
+// Track the last active project for /spawn auto-routing
+let lastActiveProject: string | null = null;
 
 // Message queue for two-way communication
 interface QueuedMessage {
@@ -66,17 +66,6 @@ const pendingQuestions = new Map<string, {
 
 // Track the last session that sent a message (for auto-routing replies)
 let lastMessageSession: string | null = null;
-
-// Clean up expired sessions periodically
-setInterval(() => {
-  const now = Date.now();
-  for (const [sessionId, session] of activeSessions.entries()) {
-    if (now - session.lastActivity.getTime() > SESSION_TIMEOUT) {
-      console.log(`🧹 Removing expired session: ${sessionId} (${session.projectName})`);
-      activeSessions.delete(sessionId);
-    }
-  }
-}, 5 * 60 * 1000); // Check every 5 minutes
 
 app.use(express.json());
 
@@ -125,26 +114,25 @@ bot.command('status', async (ctx) => {
 bot.command('help', async (ctx) => {
   await ctx.reply(
     '*Claude Telegram Bridge - Commands*\n\n' +
-    '*Session Management:*\n' +
-    '`/sessions` - List active Claude sessions\n' +
-    '`/queue` - View queued messages\n\n' +
+    '*Agent Management:*\n' +
+    '`/agents` - List all active agents\n' +
+    '`/checkin A` - Check on agent A\n' +
+    '`/spawn` ProjectName [--worktree] [prompt]\n' +
+    '`/spawned` - List spawned processes\n' +
+    '`/kill` ProjectName\n' +
+    '`/done` - End current session\n\n' +
     '*Project Management:*\n' +
     '`/projects` - List registered projects\n' +
     '`/register` ProjectName /path [--auto-spawn]\n' +
     '`/unregister` ProjectName\n' +
-    '`/spawn` ProjectName [prompt]\n' +
-    '`/spawned` - List spawned processes\n' +
-    '`/kill` ProjectName\n\n' +
+    '`/queue` - View queued messages\n\n' +
     '*Bot Control:*\n' +
     '`/status` - Check bridge status\n' +
     '`/test` - Send test notification\n\n' +
-    '*How it works:*\n' +
-    '• Send any message - forwards to active Claude\n' +
-    '• Target specific project: `ProjectName: message`\n' +
-    '• Messages show context: 📁 ProjectName [#abc1234]\n' +
-    '• Register projects for remote spawning\n' +
-    '• Messages queue when projects are offline\n\n' +
-    'More info: See README in bridge folder',
+    '*Multi-Agent:*\n' +
+    '🌿 Use `--worktree` to run multiple agents on the same repo\n' +
+    '❤️ Agents send heartbeats every 30s — you get alerted if one dies\n' +
+    '👁️ Use `/agents` for a unified view of all running Claudes',
     { parse_mode: 'Markdown' }
   );
 });
@@ -154,24 +142,12 @@ bot.command('test', async (ctx) => {
 });
 
 bot.command('sessions', async (ctx) => {
-  const sessions = Array.from(activeSessions.values());
-
-  if (sessions.length === 0) {
-    await ctx.reply('📭 No active Claude sessions');
+  const allAgents = listAgents();
+  if (allAgents.length === 0) {
+    await ctx.reply('📭 No active sessions. Try `/agents` for the new unified view.', { parse_mode: 'Markdown' });
     return;
   }
-
-  const sessionList = sessions.map((s, i) => {
-    const shortId = s.id.substring(0, 7);
-    const idleMinutes = Math.floor((Date.now() - s.lastActivity.getTime()) / 60000);
-    const statusEmoji = s.status === 'active' ? '🟢' : '🟡';
-    return `${i + 1}. ${statusEmoji} *${s.projectName}* [#${shortId}]\n   Last active: ${idleMinutes}m ago`;
-  }).join('\n\n');
-
-  await ctx.reply(
-    `*Active Claude Sessions* (${sessions.length})\n\n${sessionList}\n\n_To send message to specific project: ProjectName: your message_`,
-    { parse_mode: 'Markdown' }
-  );
+  await ctx.reply('💡 Use `/agents` for the new unified agent view.', { parse_mode: 'Markdown' });
 });
 
 bot.command('queue', async (ctx) => {
@@ -290,52 +266,48 @@ bot.command('spawn', async (ctx) => {
   if (args.length === 0) {
     await ctx.reply(
       '🚀 *Spawn Claude in a Project*\n\n' +
-      'Usage: `/spawn ProjectName [prompt]`\n\n' +
-      'Example:\n' +
+      'Usage: `/spawn ProjectName [--worktree] [prompt]`\n\n' +
+      'Examples:\n' +
       '`/spawn MyApp`\n' +
-      '`/spawn MyApp "Fix the login bug"`',
+      '`/spawn MyApp "Fix the login bug"`\n' +
+      '`/spawn MyApp --worktree "Add dark mode"`\n\n' +
+      '🌿 `--worktree` creates an isolated git branch',
       { parse_mode: 'Markdown' }
     );
     return;
   }
 
   const projectName = args[0];
-  const initialPrompt = args.slice(1).join(' ') || undefined;
+  const useWorktree = args.includes('--worktree');
+  const filteredArgs = args.slice(1).filter(a => a !== '--worktree');
+  const initialPrompt = filteredArgs.join(' ') || undefined;
 
   try {
-    await ctx.reply(`⏳ Starting Claude in *${projectName}*...`, { parse_mode: 'Markdown' });
+    const worktreeLabel = useWorktree ? ' (worktree)' : '';
+    await ctx.reply(`⏳ Starting Claude for *${projectName}*${worktreeLabel}...`, { parse_mode: 'Markdown' });
 
-    // Create callback to send Claude output to Telegram
     const outputCallback = async (data: string, isError: boolean) => {
-      console.log(`[CALLBACK] Received output for ${projectName}: ${data.substring(0, 100)}...`);
-
-      if (!chatId) {
-        console.error('[CALLBACK] No chatId available, cannot send to Telegram');
-        return;
-      }
-
+      if (!chatId) return;
       try {
         const emoji = isError ? '❌' : '🤖';
-        console.log(`[CALLBACK] Sending to Telegram chatId: ${chatId}`);
-        await bot.telegram.sendMessage(
-          chatId,
-          `📁 *${projectName}*\n${emoji} ${data}`,
-          { parse_mode: 'Markdown' }
-        );
-        console.log(`[CALLBACK] Successfully sent to Telegram`);
+        await bot.telegram.sendMessage(chatId, `📁 *${projectName}*\n${emoji} ${data}`, { parse_mode: 'Markdown' });
       } catch (error) {
-        console.error('[CALLBACK] Failed to send Claude output to Telegram:', error);
+        try {
+          await bot.telegram.sendMessage(chatId, `${projectName}: ${data}`);
+        } catch {}
       }
     };
 
-    console.log(`[SPAWN] Creating callback for ${projectName}, chatId: ${chatId}`);
-    const result = await spawnClaude(projectName, initialPrompt, outputCallback);
+    const result = await spawnClaude(projectName, initialPrompt, outputCallback, undefined, {
+      useWorktree,
+      taskDescription: initialPrompt,
+    });
 
     if (result.success) {
+      lastActiveProject = projectName;
+      const agentInfo = result.agentId ? ` (agent: ${result.agentId.substring(0, 8)})` : '';
       await ctx.reply(
-        `${result.message}\n\n` +
-        `PID: ${result.pid}\n\n` +
-        `You can now send messages to it: \`${projectName}: your message\``,
+        `${result.message}${agentInfo}\n\nReply to continue. Send /done to end.`,
         { parse_mode: 'Markdown' }
       );
     } else {
@@ -380,7 +352,8 @@ bot.command('spawned', async (ctx) => {
 
     const spawnedList = spawned.map((s, i) => {
       const prompt = s.initialPrompt ? `\n   💬 "${s.initialPrompt.substring(0, 50)}${s.initialPrompt.length > 50 ? '...' : ''}"` : '';
-      return `${i + 1}. *${s.projectName}*\n   🆔 PID: ${s.pid}\n   ⏱️  Running: ${s.runningMinutes}m${prompt}`;
+      const wt = s.worktreeBranch ? `\n   🌿 Worktree: ${s.worktreeBranch}` : '';
+      return `${i + 1}. *${s.projectName}*\n   🆔 ${s.agentId.substring(0, 12)}\n   ⏱️  Running: ${s.runningMinutes}m${wt}${prompt}`;
     }).join('\n\n');
 
     await ctx.reply(
@@ -390,6 +363,79 @@ bot.command('spawned', async (ctx) => {
   } catch (error: any) {
     await ctx.reply(`❌ Error: ${error.message}`);
   }
+});
+
+bot.command('agents', async (ctx) => {
+  const allAgents = listAgents();
+
+  if (allAgents.length === 0) {
+    await ctx.reply('📭 No active Claude agents\n\nSpawn with: `/spawn ProjectName`', { parse_mode: 'Markdown' });
+    return;
+  }
+
+  const agentList = allAgents.map((a) => {
+    const shortId = a.id.substring(0, 7);
+    const heartbeatAge = Math.floor((Date.now() - a.lastHeartbeat.getTime()) / 1000);
+    const statusEmoji = a.status === 'active' ? '🟢' : a.status === 'idle' ? '🟡' : '💀';
+    const sourceEmoji = a.source === 'mcp' ? '🔌' : '🚀';
+    const worktreeInfo = a.worktreeBranch ? ` 🌿 \`${a.worktreeBranch}\`` : '';
+    const task = a.taskDescription ? `\n   📝 "${a.taskDescription.substring(0, 60)}${a.taskDescription.length > 60 ? '...' : ''}"` : '';
+    return `${statusEmoji} *${a.label}* — ${a.projectName} [#${shortId}]${worktreeInfo}\n   ${sourceEmoji} ${a.source} · ❤️ ${heartbeatAge}s ago${task}`;
+  }).join('\n\n');
+
+  await ctx.reply(
+    `*Active Agents* (${allAgents.length})\n\n${agentList}\n\n` +
+    `🟢 Active  🟡 Idle  💀 Dead\n` +
+    `🔌 MCP session  🚀 Spawned\n\n` +
+    `Check in: \`/checkin A\` or \`/checkin ProjectName:A\``,
+    { parse_mode: 'Markdown' }
+  );
+});
+
+bot.command('checkin', async (ctx) => {
+  const args = ctx.message.text.split(' ').slice(1);
+
+  if (args.length === 0) {
+    await ctx.reply(
+      '👋 *Check In on an Agent*\n\n' +
+      'Usage: `/checkin A` or `/checkin ProjectName:A`\n\n' +
+      'This sends a status request to the agent. Use `/agents` to see all agents.',
+      { parse_mode: 'Markdown' }
+    );
+    return;
+  }
+
+  const input = args[0];
+  let agent;
+
+  if (input.includes(':')) {
+    const [projectName, label] = input.split(':');
+    agent = findAgentByLabel(projectName, label);
+  } else {
+    const allAgents = listAgents();
+    agent = allAgents.find(a => a.label.toUpperCase() === input.toUpperCase());
+  }
+
+  if (!agent) {
+    await ctx.reply(`❌ Agent not found: ${input}\n\nUse \`/agents\` to see active agents.`, { parse_mode: 'Markdown' });
+    return;
+  }
+
+  const heartbeatAge = Math.floor((Date.now() - agent.lastHeartbeat.getTime()) / 1000);
+  const runningMinutes = Math.floor((Date.now() - agent.startTime.getTime()) / 60000);
+  const statusEmoji = agent.status === 'active' ? '🟢' : agent.status === 'idle' ? '🟡' : '💀';
+  const worktreeInfo = agent.worktreeBranch ? `\n🌿 Worktree: \`${agent.worktreeBranch}\`` : '';
+
+  await ctx.reply(
+    `${statusEmoji} *Agent ${agent.label} — ${agent.projectName}*\n\n` +
+    `🆔 ${agent.id.substring(0, 7)}\n` +
+    `📡 Source: ${agent.source}\n` +
+    `⏱️ Running: ${runningMinutes}m\n` +
+    `❤️ Last heartbeat: ${heartbeatAge}s ago\n` +
+    `📂 ${agent.projectPath}${worktreeInfo}\n` +
+    `📝 ${agent.taskDescription || 'No task description'}`,
+    { parse_mode: 'Markdown' }
+  );
 });
 
 // Listen for any text messages from user
@@ -416,9 +462,9 @@ bot.on('text', async (ctx) => {
   if (projectMatch) {
     const [, targetProject, actualMessage] = projectMatch;
 
-    // Check if project has an active session
-    const activeSession = Array.from(activeSessions.values())
-      .find(s => s.projectName.toLowerCase() === targetProject.toLowerCase());
+    // Check if project has an active agent
+    const activeAgents = listAgents(targetProject);
+    const activeSession = activeAgents.length > 0 ? activeAgents[0] : null;
 
     // Check if Claude is actually running (not just session registered)
     const claudeActuallyRunning = isClaudeRunning(targetProject);
@@ -437,7 +483,7 @@ bot.on('text', async (ctx) => {
       // Clean up stale session if Claude exited
       if (activeSession && !claudeActuallyRunning) {
         console.log(`[CLEANUP] Removing stale session for ${activeSession.projectName} (Claude not running)`);
-        activeSessions.delete(activeSession.id);
+        unregisterAgent(activeSession.id);
       }
       // No active session - check if project is registered and should auto-spawn
       try {
@@ -531,17 +577,17 @@ bot.on('text', async (ctx) => {
   }
 
   // No project specified - check if we should auto-route to last session
-  if (lastMessageSession && activeSessions.has(lastMessageSession)) {
-    const session = activeSessions.get(lastMessageSession)!;
+  const lastSession = lastMessageSession ? getAgent(lastMessageSession) : undefined;
+  if (lastSession) {
     messageQueue.push({
       from,
       message,
       timestamp: new Date(),
       read: false,
-      sessionId: lastMessageSession
+      sessionId: lastMessageSession!
     });
-    await ctx.reply(`💬 Auto-routed to: 📁 *${session.projectName}* [#${lastMessageSession.substring(0, 7)}]`, { parse_mode: 'Markdown' });
-    console.log(`📥 Auto-routed to ${session.projectName}`);
+    await ctx.reply(`💬 Auto-routed to: 📁 *${lastSession.projectName}* [#${lastMessageSession!.substring(0, 7)}]`, { parse_mode: 'Markdown' });
+    console.log(`📥 Auto-routed to ${lastSession.projectName}`);
   } else {
     // No recent session - add to general message queue
     messageQueue.push({
@@ -555,68 +601,142 @@ bot.on('text', async (ctx) => {
   }
 });
 
-// Register or update a Claude session
+// Heartbeat monitoring — check every 60s, alert if agent missed 3 heartbeats (90s)
+setInterval(async () => {
+  const deadAgents = checkForDeadAgents(90_000);
+
+  for (const agent of deadAgents) {
+    if (chatId) {
+      const label = agent.label;
+      const shortId = agent.id.substring(0, 7);
+      const worktreeInfo = agent.worktreeBranch ? ` (worktree: ${agent.worktreeBranch})` : '';
+      try {
+        await bot.telegram.sendMessage(
+          chatId,
+          `💀 *Agent ${label} is down!*\n\n` +
+          `📁 *${agent.projectName}*${worktreeInfo}\n` +
+          `🆔 #${shortId}\n` +
+          `🕐 Last heartbeat: ${Math.floor((Date.now() - agent.lastHeartbeat.getTime()) / 1000)}s ago\n` +
+          `📝 ${agent.taskDescription || 'No task description'}\n\n` +
+          `Restart with: \`/spawn ${agent.projectName}${agent.worktreeBranch ? ' --worktree' : ''}\``,
+          { parse_mode: 'Markdown' }
+        );
+      } catch (error) {
+        console.error('Failed to send dead agent alert:', error);
+      }
+    }
+  }
+
+  if (deadAgents.length > 0) {
+    purgeDeadAgents();
+  }
+}, 60_000);
+
+// Register an agent
+app.post('/agents/register', (req, res) => {
+  const { id, projectName, projectPath, source, pid, worktreeBranch, worktreePath, taskDescription } = req.body;
+
+  if (!id || !projectName || !projectPath) {
+    return res.status(400).json({ error: 'id, projectName, and projectPath are required' });
+  }
+
+  const agent = registerAgent({
+    id,
+    projectName,
+    projectPath,
+    source: source || 'mcp',
+    pid,
+    worktreeBranch,
+    worktreePath,
+    taskDescription,
+  });
+
+  console.log(`📝 Agent registered: ${agent.label} — ${projectName} [${id.substring(0, 7)}]`);
+  res.json({ success: true, agent });
+});
+
+// Agent heartbeat
+app.post('/agents/:id/heartbeat', (req, res) => {
+  const { id } = req.params;
+  const success = agentHeartbeat(id);
+
+  if (success) {
+    res.json({ success: true });
+  } else {
+    res.status(404).json({ error: 'Agent not found' });
+  }
+});
+
+// List all agents
+app.get('/agents', (req, res) => {
+  const projectName = req.query.project as string | undefined;
+  const allAgents = listAgents(projectName);
+
+  res.json({
+    agents: allAgents.map(a => ({
+      ...a,
+      heartbeatAge: Math.floor((Date.now() - a.lastHeartbeat.getTime()) / 1000),
+      runningMinutes: Math.floor((Date.now() - a.startTime.getTime()) / 60000),
+    })),
+    count: allAgents.length
+  });
+});
+
+// Get specific agent
+app.get('/agents/:id', (req, res) => {
+  const agent = getAgent(req.params.id);
+  if (agent) {
+    res.json({ agent });
+  } else {
+    res.status(404).json({ error: 'Agent not found' });
+  }
+});
+
+// Backward-compatible aliases
 app.post('/session/register', (req, res) => {
   const { sessionId, projectName, projectPath } = req.body;
-
   if (!sessionId || !projectName || !projectPath) {
     return res.status(400).json({ error: 'sessionId, projectName, and projectPath are required' });
   }
 
-  const now = new Date();
-  const existing = activeSessions.get(sessionId);
+  const agent = registerAgent({
+    id: sessionId,
+    projectName,
+    projectPath,
+    source: 'mcp',
+  });
 
-  if (existing) {
-    // Update existing session
-    existing.lastActivity = now;
-    existing.status = 'active';
-  } else {
-    // Create new session
-    activeSessions.set(sessionId, {
-      id: sessionId,
-      projectName,
-      projectPath,
-      startTime: now,
-      lastActivity: now,
-      status: 'active'
-    });
-    console.log(`📝 Registered new session: ${sessionId} (${projectName})`);
-  }
-
-  res.json({ success: true, sessionId, projectName });
+  res.json({ success: true, sessionId, projectName, label: agent.label });
 });
 
-// Update session activity
 app.post('/session/heartbeat', (req, res) => {
   const { sessionId } = req.body;
-
   if (!sessionId) {
     return res.status(400).json({ error: 'sessionId is required' });
   }
 
-  const session = activeSessions.get(sessionId);
-  if (session) {
-    session.lastActivity = new Date();
-    session.status = 'active';
+  const success = agentHeartbeat(sessionId);
+  if (success) {
     res.json({ success: true });
   } else {
     res.status(404).json({ error: 'Session not found' });
   }
 });
 
-// List active sessions
 app.get('/sessions', (req, res) => {
-  const sessions = Array.from(activeSessions.values()).map(s => ({
-    id: s.id,
-    projectName: s.projectName,
-    projectPath: s.projectPath,
-    startTime: s.startTime,
-    lastActivity: s.lastActivity,
-    status: s.status,
-    idleMinutes: Math.floor((Date.now() - s.lastActivity.getTime()) / 60000)
-  }));
-
-  res.json({ sessions, count: sessions.length });
+  const allAgents = listAgents();
+  res.json({
+    sessions: allAgents.map(a => ({
+      id: a.id,
+      projectName: a.projectName,
+      projectPath: a.projectPath,
+      startTime: a.startTime,
+      lastActivity: a.lastHeartbeat,
+      status: a.status,
+      idleMinutes: Math.floor((Date.now() - a.lastHeartbeat.getTime()) / 60000),
+    })),
+    count: allAgents.length
+  });
 });
 
 // Queue management endpoints
@@ -710,9 +830,9 @@ app.post('/notify', async (req, res) => {
     // Add project context if session ID provided
     let projectContext = '';
     if (sessionId) {
-      const session = activeSessions.get(sessionId);
+      const session = getAgent(sessionId);
       if (session) {
-        session.lastActivity = new Date();
+        agentHeartbeat(sessionId);
         const shortId = sessionId.substring(0, 7);
         projectContext = `📁 *${session.projectName}* [#${shortId}]\n`;
         // Track this as the last session that sent a message
