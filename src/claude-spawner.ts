@@ -1,10 +1,11 @@
 // Claude Spawner for InnerVoice
 // Spawns Claude Code instances remotely from Telegram
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execSync, ChildProcess } from 'child_process';
 import { findProject, touchProject } from './project-registry.js';
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
+import { registerAgent, unregisterAgent } from './agent-tracker.js';
 
 // Load .env file from a directory and return as object
 function loadEnvFile(dirPath: string): Record<string, string> {
@@ -16,14 +17,12 @@ function loadEnvFile(dirPath: string): Record<string, string> {
       const content = readFileSync(envPath, 'utf-8');
       for (const line of content.split('\n')) {
         const trimmed = line.trim();
-        // Skip comments and empty lines
         if (!trimmed || trimmed.startsWith('#')) continue;
 
         const eqIndex = trimmed.indexOf('=');
         if (eqIndex > 0) {
           const key = trimmed.substring(0, eqIndex).trim();
           let value = trimmed.substring(eqIndex + 1).trim();
-          // Remove quotes if present
           if ((value.startsWith('"') && value.endsWith('"')) ||
               (value.startsWith("'") && value.endsWith("'"))) {
             value = value.slice(1, -1);
@@ -41,27 +40,100 @@ function loadEnvFile(dirPath: string): Record<string, string> {
 }
 
 interface SpawnedProcess {
+  agentId: string;
   projectName: string;
   process: ChildProcess;
   startTime: Date;
   initialPrompt?: string;
+  worktreeBranch?: string;
+  worktreePath?: string;
   onOutput?: (data: string, isError: boolean) => void;
 }
 
+// Keyed by agentId (not projectName) — allows multiple agents per project
 const activeProcesses = new Map<string, SpawnedProcess>();
+
+// Track last session ID per agent (for --resume)
+const agentLastSessionId = new Map<string, string>();
+
+// Get last session ID for a project (for --resume) — finds most recent agent
+export function getLastSessionId(projectName: string): string | undefined {
+  for (const [agentId, sp] of activeProcesses.entries()) {
+    if (sp.projectName === projectName) {
+      return agentLastSessionId.get(agentId);
+    }
+  }
+  // Fallback: check all stored IDs
+  for (const [agentId, sessionId] of agentLastSessionId.entries()) {
+    if (agentId.startsWith(projectName)) {
+      return sessionId;
+    }
+  }
+  return undefined;
+}
+
+// Create a git worktree for isolated work
+function createWorktree(projectPath: string, branchName: string): string {
+  const worktreeDir = join(projectPath, '.claude', 'worktrees', branchName);
+  try {
+    execSync(`git worktree add "${worktreeDir}" -b "${branchName}"`, {
+      cwd: projectPath,
+      stdio: 'pipe',
+    });
+    console.log(`[WORKTREE] Created worktree: ${worktreeDir} (branch: ${branchName})`);
+    return worktreeDir;
+  } catch (error: any) {
+    // Branch may already exist — try without -b
+    try {
+      execSync(`git worktree add "${worktreeDir}" "${branchName}"`, {
+        cwd: projectPath,
+        stdio: 'pipe',
+      });
+      return worktreeDir;
+    } catch {
+      throw new Error(`Failed to create worktree: ${error.message}`);
+    }
+  }
+}
+
+// Remove a git worktree
+function removeWorktree(projectPath: string, worktreeDir: string): void {
+  try {
+    execSync(`git worktree remove "${worktreeDir}" --force`, {
+      cwd: projectPath,
+      stdio: 'pipe',
+    });
+    console.log(`[WORKTREE] Removed worktree: ${worktreeDir}`);
+  } catch (error) {
+    console.error(`[WORKTREE] Failed to remove worktree:`, error);
+  }
+}
+
+// Generate a unique agent ID
+function generateAgentId(projectName: string): string {
+  return `${projectName}-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
+}
 
 // Spawn Claude in a project
 export async function spawnClaude(
   projectName: string,
   initialPrompt?: string,
-  onOutput?: (data: string, isError: boolean) => void
-): Promise<{ success: boolean; message: string; pid?: number }> {
-  // Check if already running
-  if (activeProcesses.has(projectName)) {
-    return {
-      success: false,
-      message: `Claude is already running in ${projectName}`
-    };
+  onOutput?: (data: string, isError: boolean) => void,
+  resumeSessionId?: string,
+  options?: { useWorktree?: boolean; taskDescription?: string }
+): Promise<{ success: boolean; message: string; pid?: number; agentId?: string }> {
+  // If NOT using worktree, check for existing agent on this project (backward compat)
+  if (!options?.useWorktree) {
+    const existing = Array.from(activeProcesses.values()).find(
+      sp => sp.projectName === projectName && !sp.worktreeBranch
+    );
+    if (existing) {
+      console.log(`[SPAWN] ❌ BLOCKED: Claude already running in ${projectName} on main (agentId: ${existing.agentId})`);
+      return {
+        success: false,
+        message: `Claude is already running in ${projectName}. Use --worktree to spawn an additional agent.`
+      };
+    }
   }
 
   // Find project in registry
@@ -73,93 +145,157 @@ export async function spawnClaude(
     };
   }
 
+  const agentId = generateAgentId(projectName);
+  let workingDir = project.path;
+  let worktreeBranch: string | undefined;
+  let worktreePath: string | undefined;
+
+  // Create worktree if requested
+  if (options?.useWorktree) {
+    const branchName = `agent-${agentId.substring(agentId.length - 8)}`;
+    try {
+      worktreePath = createWorktree(project.path, branchName);
+      worktreeBranch = branchName;
+      workingDir = worktreePath;
+    } catch (error: any) {
+      return {
+        success: false,
+        message: `Failed to create worktree: ${error.message}`
+      };
+    }
+  }
+
   try {
-    // Load project's .env file to pass to Claude
     const projectEnv = loadEnvFile(project.path);
 
-    // Spawn Claude Code
-    // Use -p flag to pass prompt, otherwise Claude expects stdin
-    const args = initialPrompt ? ['-p', initialPrompt] : [];
-    const claudeProcess = spawn('claude', args, {
-      cwd: project.path,
+    const isWindows = process.platform === 'win32';
+    const args: string[] = [];
+    if (resumeSessionId) {
+      args.push('--resume', resumeSessionId);
+    }
+    if (initialPrompt) {
+      const prompt = isWindows ? `"${initialPrompt.replace(/"/g, '\\"')}"` : initialPrompt;
+      args.push('-p', prompt);
+    }
+    args.push('--dangerously-skip-permissions');
+    args.push('--output-format', 'json');
+
+    console.log(`[SPAWN] ▶ Spawning Claude agent ${agentId}`);
+    console.log(`[SPAWN]   project: ${projectName}, cwd: ${workingDir}`);
+    console.log(`[SPAWN]   worktree: ${worktreeBranch || 'NONE (main)'}`);
+    console.log(`[SPAWN]   prompt: "${initialPrompt || 'NONE'}"`);
+
+    const claudeCmd = isWindows ? 'claude.cmd' : 'claude';
+
+    const claudeProcess = spawn(claudeCmd, args, {
+      cwd: workingDir,
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
+      detached: !isWindows,
+      shell: isWindows,
       env: {
-        ...process.env,
-        ...projectEnv, // Include project's .env variables
-        INNERVOICE_SPAWNED: '1' // Mark as spawned by InnerVoice
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(([key]) =>
+            !key.startsWith('CLAUDECODE') && !key.startsWith('CLAUDE_CODE')
+          )
+        ),
+        ...projectEnv,
+        INNERVOICE_SPAWNED: '1',
+        INNERVOICE_AGENT_ID: agentId,
       }
     });
 
-    // Store process
-    activeProcesses.set(projectName, {
+    const spawned: SpawnedProcess = {
+      agentId,
       projectName,
       process: claudeProcess,
       startTime: new Date(),
       initialPrompt,
+      worktreeBranch,
+      worktreePath,
       onOutput
+    };
+
+    activeProcesses.set(agentId, spawned);
+
+    // Register with unified agent tracker
+    registerAgent({
+      id: agentId,
+      projectName,
+      projectPath: workingDir,
+      source: 'spawn',
+      pid: claudeProcess.pid,
+      worktreeBranch,
+      worktreePath,
+      taskDescription: options?.taskDescription || initialPrompt,
     });
 
-    // Update last accessed
     await touchProject(projectName);
 
-    // Handle output - log and optionally send to callback
+    // Handle stdout — parse JSON output
+    let stdoutBuffer = '';
     if (claudeProcess.stdout) {
       claudeProcess.stdout.on('data', (data) => {
-        const output = data.toString().trim();
-        console.log(`[${projectName}] ${output}`);
+        stdoutBuffer += data.toString();
+      });
 
-        // Send to callback if provided
-        if (onOutput) {
-          console.log(`[DEBUG] Invoking onOutput callback for stdout in ${projectName}`);
-          try {
-            onOutput(output, false);
-          } catch (error) {
-            console.error(`[ERROR] onOutput callback failed for ${projectName}:`, error);
+      claudeProcess.on('close', (code) => {
+        console.log(`[${agentId}] CLOSE (code: ${code}), buffer: ${stdoutBuffer.length} bytes`);
+        try {
+          const result = JSON.parse(stdoutBuffer.trim());
+          if (result.session_id) {
+            agentLastSessionId.set(agentId, result.session_id);
           }
-        } else {
-          console.warn(`[WARN] No onOutput callback provided for ${projectName}`);
+          const textContent = result.result || '';
+          if (textContent && onOutput) {
+            onOutput(textContent, false);
+          }
+        } catch {
+          const output = stdoutBuffer.trim();
+          if (output && onOutput) {
+            onOutput(output, false);
+          }
         }
       });
     }
 
+    // Handle stderr
     if (claudeProcess.stderr) {
       claudeProcess.stderr.on('data', (data) => {
         const output = data.toString().trim();
-        console.error(`[${projectName}] ${output}`);
-
-        // Send errors to callback if provided
-        if (onOutput) {
-          console.log(`[DEBUG] Invoking onOutput callback for stderr in ${projectName}`);
-          try {
-            onOutput(output, true);
-          } catch (error) {
-            console.error(`[ERROR] onOutput callback failed for ${projectName}:`, error);
-          }
+        if (output) {
+          console.error(`[${agentId}] STDERR: ${output}`);
         }
       });
     }
 
     // Handle exit
     claudeProcess.on('exit', (code) => {
-      console.log(`🛑 Claude exited in ${projectName} (code: ${code})`);
-      activeProcesses.delete(projectName);
+      console.log(`🛑 Agent ${agentId} exited (code: ${code})`);
+      activeProcesses.delete(agentId);
+      unregisterAgent(agentId);
     });
 
     claudeProcess.on('error', (error) => {
-      console.error(`❌ Error spawning Claude in ${projectName}:`, error);
-      activeProcesses.delete(projectName);
+      console.error(`❌ Agent ${agentId} error: ${error.message}`);
+      activeProcesses.delete(agentId);
+      unregisterAgent(agentId);
+      if (onOutput) {
+        onOutput(`Failed to start Claude: ${error.message}`, true);
+      }
     });
 
-    // Unref so it doesn't keep Node running
-    claudeProcess.unref();
-
+    const label = worktreeBranch ? ` (worktree: ${worktreeBranch})` : '';
     return {
       success: true,
-      message: `✅ Claude started in ${projectName}${initialPrompt ? ` with prompt: "${initialPrompt}"` : ''}`,
-      pid: claudeProcess.pid
+      message: `✅ Agent started in ${projectName}${label}${initialPrompt ? ` — "${initialPrompt}"` : ''}`,
+      pid: claudeProcess.pid,
+      agentId,
     };
   } catch (error: any) {
+    // Clean up worktree on failure
+    if (worktreePath) {
+      removeWorktree(project.path, worktreePath);
+    }
     return {
       success: false,
       message: `Failed to spawn Claude: ${error.message}`
@@ -167,23 +303,39 @@ export async function spawnClaude(
   }
 }
 
-// Kill a spawned Claude process
-export function killClaude(projectName: string): { success: boolean; message: string } {
-  const spawned = activeProcesses.get(projectName);
+// Kill a spawned Claude process (by project name — kills first match, or by agentId)
+export function killClaude(identifier: string): { success: boolean; message: string } {
+  // Try as agentId first
+  let spawned = activeProcesses.get(identifier);
+
+  // Fallback: find by project name
+  if (!spawned) {
+    spawned = Array.from(activeProcesses.values()).find(
+      sp => sp.projectName.toLowerCase() === identifier.toLowerCase()
+    );
+  }
 
   if (!spawned) {
     return {
       success: false,
-      message: `No active Claude process found for ${projectName}`
+      message: `No active Claude process found for ${identifier}`
     };
   }
 
   try {
     spawned.process.kill('SIGTERM');
-    activeProcesses.delete(projectName);
+    activeProcesses.delete(spawned.agentId);
+    unregisterAgent(spawned.agentId);
+
+    // Clean up worktree if applicable
+    if (spawned.worktreePath) {
+      const project = { path: spawned.worktreePath.split('.claude')[0].replace(/[/\\]$/, '') };
+      removeWorktree(project.path, spawned.worktreePath);
+    }
+
     return {
       success: true,
-      message: `✅ Claude process terminated in ${projectName}`
+      message: `✅ Agent ${spawned.agentId} terminated in ${spawned.projectName}`
     };
   } catch (error: any) {
     return {
@@ -193,24 +345,35 @@ export function killClaude(projectName: string): { success: boolean; message: st
   }
 }
 
+// Get session URL (unused, kept for interface compat)
+export function getSessionUrl(_projectName: string): string | null {
+  return null;
+}
+
 // List all spawned processes
 export function listSpawnedProcesses(): Array<{
+  agentId: string;
   projectName: string;
   pid?: number;
   startTime: Date;
   initialPrompt?: string;
   runningMinutes: number;
+  worktreeBranch?: string;
 }> {
   return Array.from(activeProcesses.values()).map(sp => ({
+    agentId: sp.agentId,
     projectName: sp.projectName,
     pid: sp.process.pid,
     startTime: sp.startTime,
     initialPrompt: sp.initialPrompt,
-    runningMinutes: Math.floor((Date.now() - sp.startTime.getTime()) / 60000)
+    runningMinutes: Math.floor((Date.now() - sp.startTime.getTime()) / 60000),
+    worktreeBranch: sp.worktreeBranch,
   }));
 }
 
-// Check if Claude is running in a project
+// Check if Claude is running in a project (any agent)
 export function isClaudeRunning(projectName: string): boolean {
-  return activeProcesses.has(projectName);
+  return Array.from(activeProcesses.values()).some(
+    sp => sp.projectName.toLowerCase() === projectName.toLowerCase()
+  );
 }
